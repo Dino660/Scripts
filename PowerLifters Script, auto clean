@@ -19,6 +19,8 @@ local CONFIG = {
 	PAUSA_BUSQUEDA = 1,
 	MARGEN = 2,
 	TECLA_TOGGLE = Enum.KeyCode.F6,
+	-- Carpetas dentro de workspace.gym cuyos prompts se apagan mientras el script está activo
+	ZONAS_EJERCICIO = { "machines", "calisthenics" },
 }
 -- ==========================================
 
@@ -428,16 +430,29 @@ local function aislar(prompt, root)
 	return lista
 end
 
--- Las máquinas están en workspace.gym.machines: sus prompts quedan apagados
+-- Zonas de ejercicio (CONFIG.ZONAS_EJERCICIO): sus prompts quedan apagados
 -- (solo en tu cliente) mientras el script esté activo, y se restauran al pausar
-local maquinas = gym:FindFirstChild("machines")
+local zonas = {}
+for _, nombre in ipairs(CONFIG.ZONAS_EJERCICIO) do
+	local z = gym:FindFirstChild(nombre)
+	if z then
+		table.insert(zonas, z)
+	else
+		print("[Auto-limpieza] aviso: no existe workspace.gym." .. nombre)
+	end
+end
+
+local function apagar(d)
+	if d:IsA("ProximityPrompt") and d.Enabled then
+		pcall(function() d.Enabled = false end)
+		maquinasBloqueadas[d] = true
+	end
+end
 
 bloquearMaquinas = function()
-	if not maquinas then return end
-	for _, d in ipairs(maquinas:GetDescendants()) do
-		if d:IsA("ProximityPrompt") and d.Enabled then
-			pcall(function() d.Enabled = false end)
-			maquinasBloqueadas[d] = true
+	for _, z in ipairs(zonas) do
+		for _, d in ipairs(z:GetDescendants()) do
+			apagar(d)
 		end
 	end
 end
@@ -449,15 +464,10 @@ restaurarMaquinas = function()
 	table.clear(maquinasBloqueadas)
 end
 
-if maquinas then
-	table.insert(conexionesGym, maquinas.DescendantAdded:Connect(function(d)
-		if activo and d:IsA("ProximityPrompt") and d.Enabled then
-			pcall(function() d.Enabled = false end)
-			maquinasBloqueadas[d] = true
-		end
+for _, z in ipairs(zonas) do
+	table.insert(conexionesGym, z.DescendantAdded:Connect(function(d)
+		if activo then apagar(d) end
 	end))
-else
-	print("[Auto-limpieza] aviso: no existe workspace.gym.machines")
 end
 
 local function limpiar(obj, prompt)
