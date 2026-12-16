@@ -28,6 +28,10 @@ local vivo = true
 local activo = false
 local limpiadas = 0
 local ignorados = {}
+local desactivadosActuales = {} -- prompts que se apagan mientras se limpia
+local conexionesGym = {}
+local maquinasBloqueadas = {} -- prompts de máquinas apagados por el script
+local bloquearMaquinas, restaurarMaquinas -- se definen en la lógica
 
 ------------------------------------------------------------
 -- GUI
@@ -132,6 +136,9 @@ local function alternar()
 	if activo then
 		table.clear(ignorados)
 		setEstado("Buscando...")
+		if bloquearMaquinas then bloquearMaquinas() end
+	else
+		if restaurarMaquinas then restaurarMaquinas() end
 	end
 	refrescarBoton()
 end
@@ -184,6 +191,11 @@ local function cerrar()
 	vivo = false
 	activo = false
 	if conexionTecla then conexionTecla:Disconnect() end
+	for _, p in ipairs(desactivadosActuales) do
+		pcall(function() p.Enabled = true end)
+	end
+	if restaurarMaquinas then restaurarMaquinas() end
+	for _, c in ipairs(conexionesGym) do c:Disconnect() end
 	if gui then gui:Destroy() end
 	_G.AutoLimpiezaStop = nil
 end
@@ -252,16 +264,39 @@ end
 
 local function caminarA(obj, prompt)
 	local alcance = math.max(4, math.min(prompt.MaxActivationDistance - CONFIG.MARGEN, 5))
+	local alcanceMax = prompt.MaxActivationDistance - 0.5 -- límite real para poder limpiar
 	local start = tick()
+	local ultimaPos, ultimoCheck, atascos = nil, tick(), 0
+
 	while vivo and activo and obj.Parent and tick() - start < CONFIG.TIEMPO_MAX_CAMINAR do
 		local _, hum, root = personaje()
 		if not root then return false end
 		local pos = posPrompt(obj, prompt)
 		if not pos then return false end
-		if (pos - root.Position).Magnitude <= alcance then
+		local dist = (pos - root.Position).Magnitude
+
+		if dist <= alcance then
 			hum:MoveTo(root.Position) -- detenerse del todo
 			return true
 		end
+
+		-- Detector de atasco (revisa cada 1.2 s si casi no se movió)
+		if tick() - ultimoCheck >= 1.2 then
+			if ultimaPos and (root.Position - ultimaPos).Magnitude < 0.8 then
+				atascos += 1
+				-- Atascado pero dentro del alcance del prompt: limpiar desde aquí
+				if dist <= alcanceMax then
+					hum:MoveTo(root.Position)
+					return true
+				end
+				hum.Jump = true
+				if atascos >= 3 then return false end -- no se puede llegar, se ignora un rato
+			else
+				atascos = 0
+			end
+			ultimaPos, ultimoCheck = root.Position, tick()
+		end
+
 		hum:MoveTo(pos)
 		task.wait(0.2)
 	end
@@ -318,7 +353,7 @@ local metodos = {
 	end,
 }
 
-local function limpiar(obj, prompt)
+local function intentarLimpiar(obj, prompt)
 	local _, _, root = personaje()
 	if not root then return end
 
@@ -363,10 +398,89 @@ local function limpiar(obj, prompt)
 	print("[Auto-limpieza] ningun metodo limpio este objeto")
 end
 
+-- Registro de todos los prompts del gym (se mantiene al día con eventos)
+local gym = carpeta.Parent
+local otrosPrompts = {}
+for _, d in ipairs(gym:GetDescendants()) do
+	if d:IsA("ProximityPrompt") then otrosPrompts[d] = true end
+end
+table.insert(conexionesGym, gym.DescendantAdded:Connect(function(d)
+	if d:IsA("ProximityPrompt") then otrosPrompts[d] = true end
+end))
+table.insert(conexionesGym, gym.DescendantRemoving:Connect(function(d)
+	otrosPrompts[d] = nil
+end))
+
+-- Apaga (solo en tu cliente) los demás prompts cercanos para que E no use una máquina
+local function aislar(prompt, root)
+	local lista = {}
+	for p in pairs(otrosPrompts) do
+		if p ~= prompt and p.Parent and p.Enabled then
+			local par = p.Parent
+			local pos = (par:IsA("BasePart") and par.Position)
+				or (par:IsA("Attachment") and par.WorldPosition)
+			if pos and (pos - root.Position).Magnitude <= p.MaxActivationDistance + 6 then
+				pcall(function() p.Enabled = false end)
+				table.insert(lista, p)
+			end
+		end
+	end
+	return lista
+end
+
+-- Las máquinas están en workspace.gym.machines: sus prompts quedan apagados
+-- (solo en tu cliente) mientras el script esté activo, y se restauran al pausar
+local maquinas = gym:FindFirstChild("machines")
+
+bloquearMaquinas = function()
+	if not maquinas then return end
+	for _, d in ipairs(maquinas:GetDescendants()) do
+		if d:IsA("ProximityPrompt") and d.Enabled then
+			pcall(function() d.Enabled = false end)
+			maquinasBloqueadas[d] = true
+		end
+	end
+end
+
+restaurarMaquinas = function()
+	for p in pairs(maquinasBloqueadas) do
+		pcall(function() p.Enabled = true end)
+	end
+	table.clear(maquinasBloqueadas)
+end
+
+if maquinas then
+	table.insert(conexionesGym, maquinas.DescendantAdded:Connect(function(d)
+		if activo and d:IsA("ProximityPrompt") and d.Enabled then
+			pcall(function() d.Enabled = false end)
+			maquinasBloqueadas[d] = true
+		end
+	end))
+else
+	print("[Auto-limpieza] aviso: no existe workspace.gym.machines")
+end
+
+local function limpiar(obj, prompt)
+	local _, _, root = personaje()
+	if not root then return end
+
+	desactivadosActuales = aislar(prompt, root)
+	local ok, err = pcall(intentarLimpiar, obj, prompt)
+	for _, p in ipairs(desactivadosActuales) do
+		pcall(function() p.Enabled = true end)
+	end
+	desactivadosActuales = {}
+
+	if not ok then
+		print("[Auto-limpieza] error al limpiar: " .. tostring(err))
+	end
+end
+
 task.spawn(function()
 	while vivo do
 		if activo then
-			local _, _, root = personaje()
+			local _, hum0, root = personaje()
+			if hum0 and hum0.Sit then hum0.Sit = false end
 			if root then
 				local objetivo = masCercana(root)
 				if objetivo then
