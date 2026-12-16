@@ -1,0 +1,392 @@
+--[[
+  Power Lifter - Auto-limpieza con GUI ligera
+  Busca basura en workspace.gym.trash, camina, limpia (ProximityPrompt) y repite.
+  Panel: botón Iniciar/Pausar, estado, contador, minimizar y cerrar. Tecla F6 también.
+]]
+
+-- Si se ejecuta dos veces, cierra la instancia anterior
+if _G.AutoLimpiezaStop then pcall(_G.AutoLimpiezaStop) end
+
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local player = Players.LocalPlayer
+
+-- ================= CONFIG =================
+local CONFIG = {
+	TIEMPO_MAX_CAMINAR = 15,
+	TIEMPO_MAX_LIMPIAR = 6,
+	TIEMPO_IGNORAR = 20,
+	PAUSA_BUSQUEDA = 1,
+	MARGEN = 2,
+	TECLA_TOGGLE = Enum.KeyCode.F6,
+}
+-- ==========================================
+
+local carpeta = workspace:WaitForChild("gym"):WaitForChild("trash")
+
+local vivo = true
+local activo = false
+local limpiadas = 0
+local ignorados = {}
+
+------------------------------------------------------------
+-- GUI
+------------------------------------------------------------
+local okPadre, padre = pcall(function()
+	return (gethui and gethui()) or game:GetService("CoreGui")
+end)
+if not okPadre or not padre then
+	padre = player:WaitForChild("PlayerGui")
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "AutoLimpiezaGUI"
+gui.ResetOnSpawn = false
+gui.Parent = padre
+
+local function redondear(obj, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 6)
+	c.Parent = obj
+end
+
+local function etiqueta(parent, texto, pos, size, tam)
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Text = texto
+	l.TextColor3 = Color3.fromRGB(230, 230, 230)
+	l.Font = Enum.Font.Gotham
+	l.TextSize = tam or 13
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.Position = pos
+	l.Size = size
+	l.Parent = parent
+	return l
+end
+
+local function boton(parent, texto, pos, size, color)
+	local b = Instance.new("TextButton")
+	b.Text = texto
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 13
+	b.TextColor3 = Color3.new(1, 1, 1)
+	b.BackgroundColor3 = color
+	b.AutoButtonColor = true
+	b.Position = pos
+	b.Size = size
+	b.Parent = parent
+	redondear(b, 6)
+	return b
+end
+
+local marco = Instance.new("Frame")
+marco.Size = UDim2.fromOffset(190, 112)
+marco.Position = UDim2.new(0, 20, 0.4, 0)
+marco.BackgroundColor3 = Color3.fromRGB(28, 28, 32)
+marco.BorderSizePixel = 0
+marco.Parent = gui
+redondear(marco, 8)
+
+-- Barra de título (se arrastra desde aquí)
+local barra = Instance.new("Frame")
+barra.Size = UDim2.new(1, 0, 0, 26)
+barra.BackgroundColor3 = Color3.fromRGB(40, 40, 46)
+barra.BorderSizePixel = 0
+barra.Parent = marco
+redondear(barra, 8)
+
+etiqueta(barra, "Auto-limpieza", UDim2.fromOffset(8, 0), UDim2.new(1, -60, 1, 0), 13)
+
+local btnMin = boton(barra, "-", UDim2.new(1, -52, 0, 3), UDim2.fromOffset(22, 20), Color3.fromRGB(70, 70, 78))
+local btnCerrar = boton(barra, "X", UDim2.new(1, -26, 0, 3), UDim2.fromOffset(22, 20), Color3.fromRGB(170, 55, 55))
+
+-- Cuerpo (se oculta al minimizar)
+local cuerpo = Instance.new("Frame")
+cuerpo.BackgroundTransparency = 1
+cuerpo.Position = UDim2.fromOffset(0, 26)
+cuerpo.Size = UDim2.new(1, 0, 1, -26)
+cuerpo.Parent = marco
+
+local lblEstado = etiqueta(cuerpo, "Estado: Pausado", UDim2.fromOffset(10, 6), UDim2.new(1, -20, 0, 16))
+local lblConteo = etiqueta(cuerpo, "Limpiadas: 0", UDim2.fromOffset(10, 24), UDim2.new(1, -20, 0, 16))
+local btnToggle = boton(cuerpo, "INICIAR (F6)", UDim2.fromOffset(10, 48), UDim2.new(1, -20, 0, 28), Color3.fromRGB(46, 140, 80))
+
+local function setEstado(txt)
+	local nuevo = "Estado: " .. txt
+	if lblEstado.Text ~= nuevo then lblEstado.Text = nuevo end
+end
+
+local function refrescarBoton()
+	if activo then
+		btnToggle.Text = "PAUSAR (F6)"
+		btnToggle.BackgroundColor3 = Color3.fromRGB(190, 120, 35)
+	else
+		btnToggle.Text = "INICIAR (F6)"
+		btnToggle.BackgroundColor3 = Color3.fromRGB(46, 140, 80)
+		setEstado("Pausado")
+	end
+end
+
+local function alternar()
+	activo = not activo
+	if activo then
+		table.clear(ignorados)
+		setEstado("Buscando...")
+	end
+	refrescarBoton()
+end
+
+-- Arrastrar: solo escucha el movimiento mientras se arrastra
+do
+	local arrastrando, inicioMouse, inicioPos, conexion
+	barra.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			arrastrando = true
+			inicioMouse = input.Position
+			inicioPos = marco.Position
+			conexion = UIS.InputChanged:Connect(function(mov)
+				if arrastrando and (mov.UserInputType == Enum.UserInputType.MouseMovement
+					or mov.UserInputType == Enum.UserInputType.Touch) then
+					local d = mov.Position - inicioMouse
+					marco.Position = UDim2.new(
+						inicioPos.X.Scale, inicioPos.X.Offset + d.X,
+						inicioPos.Y.Scale, inicioPos.Y.Offset + d.Y)
+				end
+			end)
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					arrastrando = false
+					if conexion then conexion:Disconnect() conexion = nil end
+				end
+			end)
+		end
+	end)
+end
+
+local minimizado = false
+btnMin.MouseButton1Click:Connect(function()
+	minimizado = not minimizado
+	cuerpo.Visible = not minimizado
+	marco.Size = minimizado and UDim2.fromOffset(190, 26) or UDim2.fromOffset(190, 112)
+	btnMin.Text = minimizado and "+" or "-"
+end)
+
+btnToggle.MouseButton1Click:Connect(alternar)
+
+local conexionTecla = UIS.InputBegan:Connect(function(input, procesado)
+	if not procesado and input.KeyCode == CONFIG.TECLA_TOGGLE then
+		alternar()
+	end
+end)
+
+local function cerrar()
+	vivo = false
+	activo = false
+	if conexionTecla then conexionTecla:Disconnect() end
+	if gui then gui:Destroy() end
+	_G.AutoLimpiezaStop = nil
+end
+_G.AutoLimpiezaStop = cerrar
+btnCerrar.MouseButton1Click:Connect(cerrar)
+
+------------------------------------------------------------
+-- LÓGICA
+------------------------------------------------------------
+local function personaje()
+	local char = player.Character
+	if not char then return end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if hum and root and hum.Health > 0 then
+		return char, hum, root
+	end
+end
+
+local function posicion(obj)
+	if obj:IsA("BasePart") then
+		return obj.Position
+	elseif obj:IsA("Model") then
+		return obj:GetPivot().Position
+	end
+end
+
+local function obtenerPrompt(obj)
+	return obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+end
+
+local function estaIgnorado(obj)
+	local hasta = ignorados[obj]
+	if hasta and tick() < hasta then return true end
+	ignorados[obj] = nil
+	return false
+end
+
+local function masCercana(root)
+	local mejor, mejorDist = nil, math.huge
+	for _, obj in ipairs(carpeta:GetChildren()) do
+		if not estaIgnorado(obj) then
+			local prompt = obtenerPrompt(obj)
+			local pos = posicion(obj)
+			if prompt and prompt.Enabled and pos then
+				local d = (pos - root.Position).Magnitude
+				if d < mejorDist then
+					mejor, mejorDist = obj, d
+				end
+			end
+		end
+	end
+	return mejor
+end
+
+-- Posición real del prompt (de donde se mide la distancia)
+local function posPrompt(obj, prompt)
+	local p = prompt.Parent
+	if p and p:IsA("BasePart") then
+		return p.Position
+	elseif p and p:IsA("Attachment") then
+		return p.WorldPosition
+	end
+	return posicion(obj)
+end
+
+local function caminarA(obj, prompt)
+	local alcance = math.max(4, math.min(prompt.MaxActivationDistance - CONFIG.MARGEN, 5))
+	local start = tick()
+	while vivo and activo and obj.Parent and tick() - start < CONFIG.TIEMPO_MAX_CAMINAR do
+		local _, hum, root = personaje()
+		if not root then return false end
+		local pos = posPrompt(obj, prompt)
+		if not pos then return false end
+		if (pos - root.Position).Magnitude <= alcance then
+			hum:MoveTo(root.Position) -- detenerse del todo
+			return true
+		end
+		hum:MoveTo(pos)
+		task.wait(0.2)
+	end
+	return false
+end
+
+local function terminado(obj, prompt)
+	return not obj.Parent or not prompt.Parent or not prompt.Enabled
+end
+
+local function esperar(obj, prompt, seg)
+	local t = tick()
+	while vivo and activo and not terminado(obj, prompt) and tick() - t < seg do
+		task.wait(0.1)
+	end
+	return terminado(obj, prompt)
+end
+
+local function duracion(p)
+	return math.max(p.HoldDuration, 0.1)
+end
+
+-- Métodos para activar el prompt (todos mantienen), se prueban en orden
+local metodos = {
+	-- 1) Mantener el prompt desde el cliente
+	function(obj, p)
+		p:InputHoldBegin()
+		local t = tick()
+		while tick() - t < duracion(p) + 0.6 and not terminado(obj, p) do
+			task.wait(0.05)
+		end
+		p:InputHoldEnd()
+	end,
+	-- 2) Mantener la tecla del prompt
+	function(obj, p)
+		local vim = game:GetService("VirtualInputManager")
+		local key = p.KeyboardKeyCode ~= Enum.KeyCode.Unknown
+			and p.KeyboardKeyCode or Enum.KeyCode.E
+		vim:SendKeyEvent(true, key, false, game)
+		local t = tick()
+		while tick() - t < duracion(p) + 0.6 and not terminado(obj, p) do
+			task.wait(0.05)
+		end
+		vim:SendKeyEvent(false, key, false, game)
+	end,
+	-- 3) fireproximityprompt saltando el tiempo de mantener
+	function(obj, p)
+		if not fireproximityprompt then error("sin fireproximityprompt") end
+		local h = p.HoldDuration
+		p.HoldDuration = 0
+		fireproximityprompt(p)
+		task.wait(0.1)
+		p.HoldDuration = h
+	end,
+}
+
+local function limpiar(obj, prompt)
+	local _, _, root = personaje()
+	if not root then return end
+
+	local los = prompt.RequiresLineOfSight
+	pcall(function() prompt.RequiresLineOfSight = false end)
+
+	-- Mirar hacia el prompt
+	local pos = posPrompt(obj, prompt)
+	if pos then
+		local objetivo = Vector3.new(pos.X, root.Position.Y, pos.Z)
+		if (objetivo - root.Position).Magnitude > 0.1 then
+			root.CFrame = CFrame.lookAt(root.Position, objetivo)
+		end
+	end
+	task.wait(0.15)
+
+	print(string.format(
+		"[Auto-limpieza] %s | Hold=%.2f | MaxDist=%.1f | Accion='%s' | Enabled=%s | Dist=%.1f",
+		obj:GetFullName(), prompt.HoldDuration, prompt.MaxActivationDistance,
+		prompt.ActionText, tostring(prompt.Enabled),
+		pos and (pos - root.Position).Magnitude or -1))
+
+	for i, metodo in ipairs(metodos) do
+		if not (vivo and activo) then break end
+		setEstado("Limpiando (m" .. i .. ")")
+
+		local ok, err = pcall(metodo, obj, prompt)
+		if not ok then
+			print("[Auto-limpieza] metodo " .. i .. " fallo: " .. tostring(err))
+		end
+
+		if esperar(obj, prompt, 1.5) then
+			print("[Auto-limpieza] metodo " .. i .. " funciono")
+			limpiadas += 1
+			lblConteo.Text = "Limpiadas: " .. limpiadas
+			pcall(function() prompt.RequiresLineOfSight = los end)
+			return
+		end
+	end
+
+	pcall(function() prompt.RequiresLineOfSight = los end)
+	print("[Auto-limpieza] ningun metodo limpio este objeto")
+end
+
+task.spawn(function()
+	while vivo do
+		if activo then
+			local _, _, root = personaje()
+			if root then
+				local objetivo = masCercana(root)
+				if objetivo then
+					local prompt = obtenerPrompt(objetivo)
+					setEstado("Caminando...")
+					if prompt and caminarA(objetivo, prompt) then
+						setEstado("Limpiando...")
+						limpiar(objetivo, prompt)
+					end
+					if objetivo.Parent and prompt and prompt.Enabled then
+						ignorados[objetivo] = tick() + CONFIG.TIEMPO_IGNORAR
+					end
+				else
+					setEstado("Sin basura")
+					task.wait(CONFIG.PAUSA_BUSQUEDA)
+				end
+			else
+				task.wait(1)
+			end
+		end
+		task.wait(0.1)
+	end
+end)
